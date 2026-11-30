@@ -158,6 +158,9 @@ endif
 #   make PGO=no     regular build, no training.
 #   make pgo-clean  remove the collected profile.
 #
+# jemalloc is built with the same flags, so it is instrumented and optimized
+# together with the server (dependencies are rebuilt whenever the flags change).
+#
 # If training fails the build falls back to a regular build. PGO is skipped for
 # clang, for -O0 builds (noopt, valgrind) and for sanitizer / gcov builds.
 PGO?=yes
@@ -471,8 +474,16 @@ ifeq ($(PGO_ENABLED)$(PGO_STAGE),yes)
 all:
 	@$(MAKE) pgo-profile
 	@$(MAKE) PGO_STAGE=use build-all
+	@if [ -f $(PGO_STAMP) ]; then \
+		echo "PGO: enabled, built with the profile in $(PGO_DIR)"; \
+	else \
+		echo "PGO: disabled, training failed (regular build)"; \
+	fi
 else
 all: build-all
+ifeq ($(PGO_STAGE),)
+	@echo "PGO: disabled (regular build)"
+endif
 endif
 
 build-all: $(REDIS_SERVER_NAME) $(REDIS_SENTINEL_NAME) $(REDIS_CLI_NAME) $(REDIS_BENCHMARK_NAME) $(REDIS_CHECK_RDB_NAME) $(REDIS_CHECK_AOF_NAME) $(TLS_MODULE) module_tests
@@ -536,7 +547,7 @@ persist-settings: distclean
 	echo REDIS_LDFLAGS=$(REDIS_LDFLAGS) >> .make-settings
 	echo PREV_FINAL_CFLAGS=$(FINAL_CFLAGS) >> .make-settings
 	echo PREV_FINAL_LDFLAGS=$(FINAL_LDFLAGS) >> .make-settings
-	-(cd ../deps && $(MAKE) $(DEPENDENCY_TARGETS) ENABLE_LTO="$(ENABLE_LTO)")
+	-(cd ../deps && $(MAKE) $(DEPENDENCY_TARGETS) ENABLE_LTO="$(ENABLE_LTO)" JEMALLOC_PGO_CFLAGS="$(PGO_CFLAGS)")
 
 .PHONY: persist-settings
 
