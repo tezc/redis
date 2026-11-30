@@ -186,10 +186,7 @@ ifeq ($(PGO_STAGE),generate)
 	PGO_CFLAGS=-fprofile-generate=$(PGO_DIR) -fprofile-update=prefer-atomic -DPGO_TRAIN
 	PGO_LDFLAGS=-fprofile-generate=$(PGO_DIR)
 else ifneq (,$(wildcard $(PGO_STAMP)))
-	# -Wno-maybe-uninitialized: with a profile GCC inlines differently and reports
-	# false positives, which break builds that use -Werror. The instrumented
-	# build above still compiles the same code with the warning enabled.
-	PGO_CFLAGS=-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch -Wno-maybe-uninitialized
+	PGO_CFLAGS=-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch
 	PGO_LDFLAGS=-fprofile-use=$(PGO_DIR)
 endif
 endif
