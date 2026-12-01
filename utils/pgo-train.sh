@@ -87,7 +87,7 @@ start() {
     done
     # Something else may be listening on that port: never talk to (and later
     # shut down) a server that is not ours.
-    cli "$port" info server | grep -q "^process_id:$pid" || { note "port $port is in use by another server"; return 1; }
+    cli "$port" info server | tr -d '\r' | grep -qx "process_id:$pid" || { note "port $port is in use by another server"; return 1; }
 }
 
 # stop <name> <port>: clean shutdown, so that the profile is written
