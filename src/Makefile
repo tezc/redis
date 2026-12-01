@@ -149,46 +149,34 @@ endif
 # Override default settings if possible
 -include .make-settings
 
-# Profile guided optimization (GCC only). A plain 'make' builds an instrumented
-# binary, runs the training workload in utils/pgo-train.sh against it and then
-# builds the final binary using the collected profile:
+# Profile guided optimization (GCC):
 #
-#   make            PGO build. The profile is collected again only when a source
-#                   file changed since the last training.
-#   make PGO=no     regular build, no training.
-#   make pgo-clean  remove the collected profile.
+#   make pgo        builds instrumented binaries, runs the training workload in
+#                   utils/pgo-train.sh against them, then builds the final
+#                   binaries using the collected profile.
+#   make pgo-clean  removes the profile.
+#
+# While a profile exists 'make' and 'make install' keep building with it, so
+# 'make pgo && make install' installs the optimized binaries. 'make pgo' always
+# collects a new profile. 'make distclean' removes it.
 #
 # jemalloc is built with the same flags, so it is instrumented and optimized
 # together with the server (dependencies are rebuilt whenever the flags change).
 #
-# If training fails the build falls back to a regular build. PGO is skipped for
-# clang, for -O0 builds (noopt, valgrind) and for sanitizer / gcov builds.
-PGO?=yes
+# The profile is tied to the compiler and to the location of the tree (both are
+# recorded in the stamp file); it is ignored if either one changed.
 PGO_DIR=$(CURDIR)/pgo-profile
-PGO_STAMP=$(PGO_DIR)/.trained
-PGO_ENABLED=no
-ifeq ($(PGO),yes)
-ifneq (clang,$(CLANG))
-ifeq (,$(findstring -O0,$(OPTIMIZATION) $(OPT)))
-ifndef SANITIZER
-ifeq (,$(findstring -fprofile-arcs,$(REDIS_CFLAGS)))
-	PGO_ENABLED=yes
-endif
-endif
-endif
-endif
-endif
+PGO_STAMP=pgo-profile/.trained
+PGO_ID=$(CURDIR) $(shell $(CC) --version 2>/dev/null | head -1)
 PGO_CFLAGS=
 PGO_LDFLAGS=
-ifeq ($(PGO_ENABLED),yes)
 ifeq ($(PGO_STAGE),generate)
 	# prefer-atomic: io-threads update the counters concurrently.
 	PGO_CFLAGS=-fprofile-generate=$(PGO_DIR) -fprofile-update=prefer-atomic -DPGO_TRAIN
 	PGO_LDFLAGS=-fprofile-generate=$(PGO_DIR)
-else ifneq (,$(wildcard $(PGO_STAMP)))
+else ifeq ($(strip $(PGO_ID)),$(strip $(shell cat $(PGO_STAMP) 2>/dev/null)))
 	PGO_CFLAGS=-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch
 	PGO_LDFLAGS=-fprofile-use=$(PGO_DIR)
-endif
 endif
 
 FINAL_CFLAGS=$(STD) $(WARN) $(OPT) $(DEBUG) $(CFLAGS) $(REDIS_CFLAGS) $(PGO_CFLAGS)
@@ -464,57 +452,45 @@ REDIS_CHECK_RDB_NAME=redis-check-rdb$(PROG_SUFFIX)
 REDIS_CHECK_AOF_NAME=redis-check-aof$(PROG_SUFFIX)
 ALL_SOURCES=$(sort $(patsubst %.o,%.c,$(REDIS_SERVER_OBJ) $(REDIS_VEC_SETS_OBJ) $(REDIS_CLI_OBJ) $(REDIS_BENCHMARK_OBJ)))
 
-ifeq ($(PGO_ENABLED)$(PGO_STAGE),yes)
-# PGO build: collect the profile if it is missing or older than the sources,
-# then build using it. Both steps run in a sub-make because the compiler flags
-# depend on the stage and on whether a profile exists.
-all:
-	@$(MAKE) pgo-profile
-	@$(MAKE) PGO_STAGE=use build-all
-	@if [ -f $(PGO_STAMP) ]; then \
-		echo "PGO: enabled, built with the profile in $(PGO_DIR)"; \
-	else \
-		echo "PGO: disabled, training failed (regular build)"; \
-	fi
-else
-all: build-all
-ifeq ($(PGO_STAGE),)
-	@echo "PGO: disabled (regular build)"
-endif
-endif
-
-build-all: $(REDIS_SERVER_NAME) $(REDIS_SENTINEL_NAME) $(REDIS_CLI_NAME) $(REDIS_BENCHMARK_NAME) $(REDIS_CHECK_RDB_NAME) $(REDIS_CHECK_AOF_NAME) $(TLS_MODULE) module_tests
+all: $(REDIS_SERVER_NAME) $(REDIS_SENTINEL_NAME) $(REDIS_CLI_NAME) $(REDIS_BENCHMARK_NAME) $(REDIS_CHECK_RDB_NAME) $(REDIS_CHECK_AOF_NAME) $(TLS_MODULE) module_tests
 	@echo ""
 	@echo "Hint: It's a good idea to run 'make test' ;)"
 	@echo ""
-
-.PHONY: build-all
-
-# The profile is stale when any source file is newer than the last training.
-PGO_TRAIN_DEPS=$(filter-out release.h,$(wildcard *.c *.h *.def)) Makefile ../utils/pgo-train.sh
-
-$(PGO_STAMP): $(PGO_TRAIN_DEPS)
+ifneq (,$(PGO_LDFLAGS))
+ifneq ($(PGO_STAGE),generate)
+	@echo "PGO: built with the profile in $(PGO_DIR)"
 	@echo ""
-	@echo "PGO: building the instrumented binaries (use 'make PGO=no' to skip)"
-	@echo ""
-	@rm -rf $(PGO_DIR)
-	@if $(MAKE) PGO_STAGE=generate build-all; then \
-		echo ""; echo "PGO: running the training workload"; echo ""; \
-		if ../utils/pgo-train.sh $(CURDIR)/$(REDIS_SERVER_NAME) $(CURDIR)/$(REDIS_CLI_NAME) $(CURDIR)/$(REDIS_BENCHMARK_NAME); then \
-			mkdir -p $(PGO_DIR) && touch $(PGO_STAMP); \
-		else \
-			rm -rf $(PGO_DIR); echo "PGO: training failed, falling back to a regular build"; \
-		fi; \
-	else \
-		rm -rf $(PGO_DIR); echo "PGO: instrumented build failed, falling back to a regular build"; \
-	fi
+endif
+endif
 
-pgo-profile: $(PGO_STAMP)
+# Each step is a recipe line of its own: with 'make -n' only the lines that
+# call $(MAKE) are run, so a dry run neither trains nor touches the profile.
+# The final build is a sub-make because the compiler flags depend on the stage.
+pgo:
+ifeq (clang,$(CLANG))
+	@echo "PGO: 'make pgo' needs GCC" >&2; exit 1
+endif
+ifneq (1,$(words $(CURDIR)))
+	@echo "PGO: 'make pgo' does not work in a path that contains spaces" >&2; exit 1
+endif
+	@echo ""
+	@echo "PGO: building the instrumented binaries"
+	@echo ""
+	@rm -rf pgo-profile
+	@$(MAKE) PGO_STAGE=generate all
+	@echo ""
+	@echo "PGO: running the training workload"
+	@echo ""
+	@../utils/pgo-train.sh $(CURDIR)/$(REDIS_SERVER_NAME) $(CURDIR)/$(REDIS_CLI_NAME) $(CURDIR)/$(REDIS_BENCHMARK_NAME) || \
+		{ rm -rf pgo-profile; echo "PGO: training failed" >&2; exit 1; }
+	@mkdir -p pgo-profile
+	@echo '$(strip $(PGO_ID))' > $(PGO_STAMP)
+	@$(MAKE) PGO_STAGE=use all
 
 pgo-clean:
-	rm -rf $(PGO_DIR)
+	rm -rf pgo-profile
 
-.PHONY: pgo-profile pgo-clean
+.PHONY: pgo pgo-clean
 
 Makefile.dep:
 	-$(REDIS_CC) -MM $(ALL_SOURCES) > Makefile.dep 2> /dev/null || true
@@ -628,6 +604,9 @@ distclean: clean
 	-(cd modules && $(MAKE) clean)
 	-(cd ../tests/modules && $(MAKE) clean)
 	-(rm -f .make-*)
+ifneq (,$(filter distclean,$(MAKECMDGOALS)))
+	-(rm -rf pgo-profile)
+endif
 
 .PHONY: distclean
 

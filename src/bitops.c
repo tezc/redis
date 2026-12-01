@@ -202,7 +202,9 @@ long long redisPopCountAarch64(void *s, long count) {
 
         /* Unrolling this loop makes it much slower (it is enabled when
          * building with profile feedback). */
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 8)
         #pragma GCC unroll 1
+#endif
         while (iters--) {
             uint8x16_t d0 = vld1q_u8(p +  0);
             uint8x16_t d1 = vld1q_u8(p + 16);

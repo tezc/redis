@@ -85,6 +85,9 @@ start() {
         kill -0 "$pid" 2>/dev/null || return 1
         sleep 0.1
     done
+    # Something else may be listening on that port: never talk to (and later
+    # shut down) a server that is not ours.
+    cli "$port" info server | grep -q "^process_id:$pid" || { note "port $port is in use by another server"; return 1; }
 }
 
 # stop <name> <port>: clean shutdown, so that the profile is written
@@ -616,8 +619,9 @@ hash_import() {
 }
 
 transactions() {
-    rep 1500 "multi" "incr txcounter" "set txkey $V" "get txkey" "exec" | script "$1"
-    rep 300 "watch txkey" "multi" "set txkey $S" "exec" | script "$1"
+    # the hash tag keeps both keys in one slot, for cluster mode
+    rep 1500 "multi" "incr {tx}counter" "set {tx}key $V" "get {tx}key" "exec" | script "$1"
+    rep 300 "watch {tx}key" "multi" "set {tx}key $S" "exec" | script "$1"
 }
 
 # EVALSHA, EVAL with the script body (script cache lookup), functions.
@@ -720,7 +724,10 @@ blocking() {
 
 # RENAME, DUMP + RESTORE of every type, a second database.
 keyspace() {
-    local dump_restore='return redis.call("restore", KEYS[2], 0, redis.call("dump", KEYS[1]), "replace")'
+    local dump_restore='
+        local payload = redis.call("dump", KEYS[1])
+        if not payload then return 0 end          -- the random key does not exist
+        return redis.call("restore", KEYS[2], 0, payload, "replace")'
     rep 500 "set rk $V" "rename rk rk2" "renamenx rk2 rk" | script "$1"
     lua_bench "$1" 16 2000 "$dump_restore" 2 key:__rand_int__ rst:__rand_int__
     lua_bench "$1" 16 2000 "$dump_restore" 2 sh:__rand_int__ rst:__rand_int__
@@ -793,7 +800,9 @@ observability() {
 bitmaps() {
     rep 200 "setbit nbits 100 1" "setbit nbits 70000 1" "getbit nbits 100" "bitcount nbits" | script "$1"
     cli "$1" setbit bigbits 33554431 1 >/dev/null
-    bench "$1" 16 20000 -r 33554432 setbit bigbits __rand_int__ 1
+    # through a script: SETBIT rejects the zero padded number as an offset
+    lua_bench "$1" 16 20000 'return redis.call("setbit", KEYS[1], tonumber(ARGV[1]), 1)' \
+        -r 33554432 1 bigbits __rand_int__
     lua_bench "$1" 4 400 'return redis.call("bitcount", KEYS[1], tonumber(ARGV[1]), -1)' \
         -r 4194304 1 bigbits __rand_int__
     bench "$1" 1 50 bitcount bigbits
@@ -906,11 +915,13 @@ phase "replication"
 # ------------------------------------------------- eviction (best effort)
 eviction_part() {
     start e $P_E --maxmemory 40mb --maxmemory-policy allkeys-lru || return 1
-    bench $P_E 16 2000 -r 2000 set blessed:__rand_int__ $V
+    awk -v v="$V" 'BEGIN { for (i = 0; i < 2000; i++) printf "set blessed:%012d %s\n", i, v }' |
+        $TO "$CLI" -p $P_E --pipe >/dev/null 2>&1
     bench $P_E 16 2000 -r 2000 bless set blessed:__rand_int__ no-evict
     bench $P_E 16 60000 -r 200000 -d 1024 -t set,get
     commands $P_E "$CMDS" 30 1
-    bench $P_E 16 500 bless get blessed:__rand_int__; cli $P_E bless scan 0 no-evict count 100 >/dev/null
+    bench $P_E 16 500 -r 2000 bless get blessed:__rand_int__
+    cli $P_E bless scan 0 no-evict count 100 >/dev/null
     cli $P_E config set maxmemory-policy allkeys-lfu >/dev/null
     bench $P_E 16 60000 -r 200000 -d 1024 -t set,get
     cli $P_E config set maxmemory-policy volatile-ttl >/dev/null
@@ -967,6 +978,7 @@ cluster_part() {
     cli $P_C1 config get cluster-bus-port-protected-mode | grep -qx no && C="$C --cluster-bus-port-protected-mode no"
     cli $P_C1 cluster addslotsrange 0 16383 >/dev/null
     wait_for 300 cluster_ok $P_C1 || { note "cluster: state not ok"; return 1; }
+    cli $P_C1 xgroup create bst:1 grp 0 mkstream >/dev/null
     commands $P_C1 "$CMDS" 50 || { note "cluster: command workload failed"; return 1; }
     strings $P_C1
     features $P_C1                  # the multi-key parts are refused (keys in different slots)
