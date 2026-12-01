@@ -50,6 +50,11 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/redis-pgo.XXXXXX") || exit 1
 PIDS=""
 cleanup() { for p in $PIDS; do kill -9 "$p" 2>/dev/null; done; rm -rf "$TMP"; }
 trap cleanup EXIT
+# redis-cli and redis-benchmark are instrumented as well and share source files
+# with the server (event loop, networking, allocator). Their counters go to a
+# scratch directory, so that the profile describes the server only. start()
+# removes the variable for the servers.
+export GCOV_PREFIX="$TMP/client-profile"
 note() { echo "pgo-train: $*" >&2; }
 phase() { [ -n "$PGO_TRAIN_VERBOSE" ] && note "${SECONDS}s: $*"; return 0; }
 # fail <message>: print it with the tail of the server logs and exit
@@ -76,8 +81,9 @@ cli() { local port=$1; shift; $TO "$CLI" -p "$port" "$@" 2>/dev/null; }
 start() {
     local name=$1 port=$2 i=0; shift 2
     mkdir -p "$TMP/$name"
-    "$SERVER" --port "$port" --bind 127.0.0.1 --dir "$TMP/$name" --logfile "$TMP/$name/log" \
-        --save "" --appendonly no --repl-diskless-sync-delay 0 "$@" &
+    ( unset GCOV_PREFIX
+      exec "$SERVER" --port "$port" --bind 127.0.0.1 --dir "$TMP/$name" --logfile "$TMP/$name/log" \
+          --save "" --appendonly no --repl-diskless-sync-delay 0 "$@" ) &
     local pid=$!
     PIDS="$PIDS $pid"; eval "PID_$name=$pid"
     until [ "$(cli "$port" ping)" = PONG ]; do
