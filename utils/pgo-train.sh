@@ -1,44 +1,44 @@
 #!/bin/bash
-# PGO training workload. Run by src/Makefile against a build instrumented with
-# -fprofile-generate; the profile is written when each process exits.
+# Training workload for the PGO build ("make pgo").
 #
 # usage: pgo-train.sh <redis-server> <redis-cli> <redis-benchmark>
 #
-# The goal is to exercise the code that matters for performance in production,
-# weighted roughly by how common it is, and to touch every internal encoding of
-# every data type (inside a function that runs during training, a path that is
-# never taken is treated as cold, so missing coverage can make that path slower
-# than a regular build).
+# "make pgo" does profile guided optimization with GCC. It builds Redis with
+# -fprofile-generate, runs this script to collect a profile, then builds again
+# with -fprofile-use.
 #
-# The script is organized like the workload:
+# The compiler optimizes for what it sees in the profile, so this workload
+# decides what gets faster. Commands that are common in production are sent
+# many times, less common ones fewer times. Every data type is used in every
+# encoding (listpack, hashtable, skiplist, ...), so that the profile covers
+# all of them.
 #
-#   commands      one list of single commands in three weight tiers (the hot
-#                 ones, the common ones, coverage), run against small and big
-#                 keys of every type and encoding, pipelined and not
-#   strings       SET / GET with values from 64 bytes to 16KB, and values
-#                 that look like real data
-#   dataset       keys of every type in every encoding, small to large, for
-#                 RDB save / load, full sync, AOF rewrite and slot migration
-#   features      what a list of commands cannot express: scripts, streams
-#                 with consumer groups, pub/sub, expiry, blocking pops, client
-#                 side caching, ACL users, big requests (one function each)
+# What the script does, in order:
 #
-# and these are run in the following setups:
-#
-#   standalone    commands + strings + features, SAVE and BGSAVE, restart
-#                 (RDB load) with io-threads, two replicas (full sync,
-#                 partial resync, applying the write stream)
-#   eviction      maxmemory with LRU, LFU and TTL policies
-#   active defrag compacting a fragmented heap while commands run
-#   AOF           append, rewrite, load
-#   cluster       commands + strings + features, cluster-mode SAVE and RDB
-#                 load, two replicas (as above), atomic slot migration (both
-#                 sides), redirections
+#   1. Standalone server
+#      - each command in the list below, with and without pipelining
+#      - SET / GET with values from 16 bytes to 16KB
+#      - the features a single command cannot cover: transactions, scripts,
+#        stream consumer groups, pub/sub, expiry, blocking pops, client side
+#        caching, ACL users, big requests
+#      - a dataset with keys of every type and encoding, then SAVE and BGSAVE
+#   2. Start the server again, this time with io-threads. It loads the RDB
+#      saved in step 1. Run the command list and SET / GET once more, so that
+#      they are also profiled with io-threads.
+#   3. Attach two replicas to it: full sync (to disk and diskless) and a
+#      partial resync. Run the command list once more, so that the replicas
+#      apply the writes.
+#   4. Eviction: a server with maxmemory, with LRU, LFU and TTL policies
+#   5. Active defrag: fragment the heap, defrag while commands run
+#   6. AOF: write, rewrite, load
+#   7. Cluster: steps 1 and 3 on a cluster node. Then add a second node and
+#      move half of the slots to it with atomic slot migration.
 #
 # Everything runs on loopback with small datasets and takes several minutes.
-# Set PGO_TRAIN_VERBOSE=1 to see the time spent in each part. Exits
-# non-zero if the core (standalone) part fails, the build then falls back to a
-# regular build. The other parts are best effort.
+# Set PGO_TRAIN_VERBOSE=1 to print the time spent in each step.
+#
+# If a step fails, the script exits with an error and "make pgo" stops. The
+# only step that can be skipped is active defrag, in a build without jemalloc.
 
 SERVER=$1; CLI=$2; BENCH=$3
 if ! [ -x "$SERVER" ] || ! [ -x "$CLI" ] || ! [ -x "$BENCH" ]; then
@@ -901,11 +901,12 @@ commands $P_R1 "$CMDS" 50 2                      # reads (and refused writes) on
 cli $P_M wait 2 1000 >/dev/null
 wait_for 600 caught_up $P_M $P_R1
 wait_for 600 caught_up $P_M $P_R2
-stop r1 $P_R1; stop r2 $P_R2
+stop r1 $P_R1 || fail "replica did not stop"
+stop r2 $P_R2 || fail "replica did not stop"
 stop m $P_M || fail "server did not stop"
 phase "replication"
 
-# ------------------------------------------------- eviction (best effort)
+# ------------------------------------------------- eviction
 eviction_part() {
     start e $P_E --maxmemory 40mb --maxmemory-policy allkeys-lru || return 1
     awk -v v="$V" 'BEGIN { for (i = 0; i < 2000; i++) printf "set blessed:%012d %s\n", i, v }' |
@@ -921,15 +922,17 @@ eviction_part() {
     bench $P_E 16 30000 -r 200000 setex ev:__rand_int__ 1000 $V
     return 0
 }
-eviction_part || note "eviction workload skipped or incomplete"
-stop e $P_E
+eviction_part || fail "eviction workload failed"
+stop e $P_E || fail "server did not stop"
 
 phase "eviction"
-# ------------------------------------------- active defrag (best effort)
+# ------------------------------------------- active defrag
 # Fragment the heap by deleting keys at random, then let active defrag compact
 # it while commands keep coming. Not available without jemalloc.
 defrag_part() {
     start d $P_D || return 1
+    cli $P_D info memory | grep -q '^mem_allocator:jemalloc' ||
+        { note "not built with jemalloc, active defrag skipped"; return 0; }
     commands $P_D "$CMDS" 30 2
     bench $P_D 16 400000 -r 400000 -d 200 -t set
     bench $P_D 16 200000 -r 400000 del key:__rand_int__
@@ -941,11 +944,11 @@ defrag_part() {
     wait_for 150 defrag_done $P_D
     return 0
 }
-defrag_part || note "active defrag workload skipped or incomplete"
-stop d $P_D
+defrag_part || fail "active defrag workload failed"
+stop d $P_D || fail "server did not stop"
 
 phase "defrag"
-# ------------------------------------------------------ AOF (best effort)
+# ------------------------------------------------------ AOF
 aof_part() {
     start a $P_A --appendonly yes --appendfsync everysec || return 1
     commands $P_A "$CMDS$CMDS_STANDALONE" 50 2 || return 1
@@ -958,11 +961,11 @@ aof_part() {
     start a $P_A --appendonly yes --appendfsync everysec || return 1     # AOF load
     return 0
 }
-aof_part || note "AOF workload skipped or incomplete"
-stop a $P_A
+aof_part || fail "AOF workload failed"
+stop a $P_A || fail "server did not stop"
 
 phase "aof"
-# ---------------------------------------------------- cluster (best effort)
+# ---------------------------------------------------- cluster
 cluster_part() {
     local C="--cluster-enabled yes --cluster-node-timeout 5000" id
     # Newer versions refuse an unauthenticated cluster bus unless told otherwise.
@@ -1019,9 +1022,10 @@ cluster_part() {
     if cli $P_C2 cluster migration import 0 8191 >/dev/null; then
         bench $P_C1 16 20000 set key:__rand_int__ $V          # writes during the migration
         wait_for 1200 asm_done $P_C2
-        [ "$(asm_state $P_C2)" = completed ] || note "cluster: slot migration did not complete ($(asm_state $P_C2))"
+        [ "$(asm_state $P_C2)" = completed ] ||
+            { note "cluster: slot migration did not complete ($(asm_state $P_C2))"; return 1; }
     else
-        note "cluster: slot migration not available"
+        note "cluster: slot migration did not start"; return 1
     fi
     commands $P_C1 "$CMDS" 20 1
     bench $P_C1 16 100000 --cluster -r 200000 -d 64 -t set,get
@@ -1032,8 +1036,10 @@ cluster_part() {
     cli $P_C2 wait 1 5000 >/dev/null
     return 0
 }
-cluster_part || note "cluster workload skipped or incomplete"
-stop c4 $P_C4; stop c3 $P_C3; stop c2 $P_C2; stop c1 $P_C1
+cluster_part || fail "cluster workload failed"
+for n in "c4 $P_C4" "c3 $P_C3" "c2 $P_C2" "c1 $P_C1"; do
+    stop $n || fail "server did not stop"
+done
 
 phase "cluster"
 echo "pgo-train: done"
