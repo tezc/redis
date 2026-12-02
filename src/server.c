@@ -590,16 +590,17 @@ int dictResizeAllowed(size_t moreMem, double usedRatio) {
  *  - Bring the kvobj head into L1 before keyCompare runs (only useful when
  *    the entry holds an out-of-line pointer; embedded kvobjs are already
  *    in cache from the entry prefetch).
- *  - Bring kv->ptr into L1 when the value lives in its own allocation
- *    (RAW strings, listpacks, ...), since the caller reads it next. */
+ *  - Bring the value (kv->ptr) into L1, since the caller reads it next. */
 static void *dbDictPrefetchEntryKey(const dictEntry *de) {
     return dictEntryIsKey(de) ? NULL : dictGetKey(de);
 }
 
 static void *dbDictPrefetchEntryValue(const dictEntry *de) {
     kvobj *kv = dictGetKey(de);
-    /* An embedded string is prefetched as well: the object often spans two
-     * cache lines and the value is on the second one. */
+    /* An integer is stored in the pointer itself, there is nothing to
+     * prefetch. Everything else is prefetched, including an embedded string:
+     * it is in the same allocation as the kvobj, but the allocation is not
+     * cache line aligned and the value is often on the next line. */
     if (kv->encoding == OBJ_ENCODING_INT) return NULL;
     return kv->ptr;
 }
