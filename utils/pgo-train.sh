@@ -6,8 +6,9 @@
 #
 # The goal is to exercise the code that matters for performance in production,
 # weighted roughly by how common it is, and to touch every internal encoding of
-# every data type (code that is never executed during training is optimized for
-# size, so missing coverage can make that code slower than a regular build).
+# every data type (inside a function that runs during training, a path that is
+# never taken is treated as cold, so missing coverage can make that path slower
+# than a regular build).
 #
 # The script is organized like the workload:
 #
@@ -121,7 +122,7 @@ lua_bench() {
 }
 
 # bg_cli <port> <command...>: a client that stays connected in the background
-# (subscriber, monitor). Its pid is left in $BG.
+# (subscriber). Its pid is left in $BG.
 bg_cli() {
     local port=$1; shift
     "$CLI" -p "$port" "$@" >/dev/null 2>&1 &
@@ -326,7 +327,6 @@ CMDS="
 3 ardelrange bigarr:2 0 0
 3 arnext bigarr:2
 3 arseek ring:1 5
-3 arinfo bigarr:1
 3 hincrbyfloat sh:__rand_int__ fl 1.5
 3 hpexpire sh:__rand_int__ 100000000 fields 1 f1
 3 hpttl sh:__rand_int__ fields 1 f1
@@ -337,7 +337,6 @@ CMDS="
 3 zmpop 1 sz:__rand_int__ min
 3 zrangebylex sz:__rand_int__ - +
 3 xautoclaim bst:1 grp c3 0 0-0 count 10
-3 xinfo stream bst:1
 3 digest key:__rand_int__
 3 bitfield_ro bf:__rand_int__ get u8 0
 3 bitrangeintarray bits:__rand_int__ 0 -1
@@ -348,8 +347,6 @@ CMDS="
 3 geoadd geo:1 13.361389 38.115556 m:__rand_int__
 3 geopos geo:1 m:__rand_int__
 3 geosearch geo:1 fromlonlat 13.36 38.11 byradius 10 km count 10
-3 object encoding key:__rand_int__
-3 memory usage sh:__rand_int__
 3 lpos bl:1 $V rank 1 maxlen 100
 3 linsert q:__rand_int__ before nosuch $V
 3 lrem q:__rand_int__ 1 nosuch
@@ -358,7 +355,6 @@ CMDS="
 3 zremrangebyscore bz:1 0 0
 3 expireat key:__rand_int__ 4102444800
 3 expiretime key:__rand_int__
-3 echo $V
 "
 # Keyless / multi-key commands: standalone only.
 CMDS_STANDALONE="
@@ -369,8 +365,6 @@ CMDS_STANDALONE="
 2 msetex 2 mk:__rand_int__ $V mk:__rand_int__ $V ex 100000
 2 scan 0 match key:* count 100
 2 exists key:__rand_int__ nokey:__rand_int__ skey:__rand_int__
-2 dbsize
-2 randomkey
 2 sinter ss:__rand_int__ ss:__rand_int__
 2 sunion ss:__rand_int__ ss:__rand_int__
 2 sdiff ss:__rand_int__ ss:__rand_int__
@@ -388,12 +382,10 @@ CMDS_STANDALONE="
 3 zintercard 2 sz:__rand_int__ sz:__rand_int__
 3 zrangestore zdst:__rand_int__ bz:1 0 9
 3 sort is:__rand_int__
-3 role
 3 sintercard 2 ss:__rand_int__ ss:__rand_int__
 3 pfmerge hlldst hll:__rand_int__ hll:__rand_int__
 3 bitop and bdst bits:__rand_int__ bits:__rand_int__
 3 info
-3 time
 "
 # MGET with many keys: more keys than one prefetch batch.
 MK=""; i=0; while [ $i -lt 30 ]; do MK="$MK key:__rand_int__"; i=$((i+1)); done
@@ -668,8 +660,8 @@ scripting() {
     bench "$1" 16 5000 fcall pgoset 1 fn:__rand_int__ $V
 }
 
-# Consumer groups (read, acknowledge, acknowledge + delete), XADD + XDEL,
-# consumer management. The group on bst:1 exists already.
+# Consumer groups (read, acknowledge, acknowledge + delete), XADD + XDEL.
+# The group on bst:1 exists already.
 streams() {
     lua_bench "$1" 16 2000 '
         local r = redis.call("xreadgroup", "group", "grp", "c1", "count", "10", "streams", KEYS[1], ">")
@@ -688,8 +680,6 @@ streams() {
             for _, entry in ipairs(r[1][2]) do redis.call("xackdel", KEYS[1], "grp", "ids", 1, entry[1]) end
         end
         return 1' 1 bst:1
-    rep 50 "xinfo groups bst:1" "xinfo consumers bst:1 grp" \
-           "xgroup createconsumer bst:1 grp tmpc" "xgroup delconsumer bst:1 grp tmpc" | script "$1"
 }
 
 # PUBLISH with a channel and a pattern subscriber, sharded pub/sub, and a
@@ -743,31 +733,23 @@ blocking() {
     wait $pid
 }
 
-# RENAME, DUMP + RESTORE of every type, a second database.
+# DUMP + RESTORE of every type.
 keyspace() {
     local dump_restore='
         local payload = redis.call("dump", KEYS[1])
         if not payload then return 0 end          -- the random key does not exist
         return redis.call("restore", KEYS[2], 0, payload, "replace")'
-    rep 500 "set rk $V" "rename rk rk2" "renamenx rk2 rk" | script "$1"
     lua_bench "$1" 16 2000 "$dump_restore" 2 key:__rand_int__ rst:__rand_int__
     lua_bench "$1" 16 2000 "$dump_restore" 2 sh:__rand_int__ rst:__rand_int__
     lua_bench "$1" 16 2000 "$dump_restore" 2 sz:__rand_int__ rst:__rand_int__
     lua_bench "$1" 16 20 "$dump_restore" 2 bz:1 rst:bz
-    rep 300 "select 1" "set dbkey $V" "get dbkey" "select 0" | script "$1"
 }
 
-# What client libraries do: the connection handshake, client side caching
-# (default and broadcast mode, some listeners restricted by ACL key patterns),
-# a user with key and command restrictions, short lived connections.
+# Client side caching (default and broadcast mode, some listeners restricted
+# by ACL key patterns) and a user with key and command restrictions.
 clients() {
     local subs="" i
 
-    i=0; while [ $i -lt 100 ]; do
-        printf '%s\n' "hello 3" "client setinfo lib-name pgo" "client setinfo lib-ver 1.0" \
-                      "client setname pgo" "ping" | script "$1"
-        i=$((i+1))
-    done
     { echo "hello 3"; echo "client tracking on"
       rep 2000 "get key:000000000042" "get skey:000000000043"; } | script "$1"
 
@@ -792,28 +774,16 @@ clients() {
     bench "$1" 16 20000 set key:__rand_int__ $S
     kill $subs 2>/dev/null; wait $subs 2>/dev/null
     cli "$1" acl deluser pgobcast >/dev/null
-
-    rep 30 "ping" | while read -r c; do cli "$1" $c >/dev/null; done
 }
 
-# Commands with MONITOR attached, with hotkeys tracking enabled, and the
-# commands monitoring tools send.
+# Commands with hotkeys tracking enabled.
 observability() {
-    bg_cli "$1" monitor
-    sleep 0.2
-    bench "$1" 16 10000 set key:__rand_int__ $V
-    bench "$1" 16 10000 get key:__rand_int__
-    kill $BG 2>/dev/null
-
     cli "$1" hotkeys start metrics 2 cpu net >/dev/null
     bench "$1" 16 20000 set key:__rand_int__ $V
     bench "$1" 16 20000 get key:__rand_int__
     bench "$1" 16 10000 hget sh:__rand_int__ f1
     cli "$1" hotkeys get >/dev/null
     cli "$1" hotkeys stop >/dev/null
-
-    rep 20 "info" "dbsize" "client list" "config get maxmemory" "slowlog get 10" \
-           "latency latest" "memory stats" | script "$1"
 }
 
 # Small bitmaps, and BITCOUNT over a 4MB bitmap from a random offset: the
@@ -1006,8 +976,6 @@ cluster_part() {
     strings $P_C1
     features $P_C1                  # the multi-key parts are refused (keys in different slots)
     dataset $P_C1
-    rep 20 "cluster slots" "cluster shards" "cluster nodes" "cluster info" "cluster keyslot key:1" \
-           "cluster countkeysinslot 100" "cluster getkeysinslot 100 10" | script $P_C1
     cli $P_C1 save >/dev/null
     stop c1 $P_C1 || return 1
     start c1 $P_C1 $C || { note "cluster: node did not restart"; return 1; }    # cluster-mode RDB load
