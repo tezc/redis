@@ -175,7 +175,9 @@ ifeq ($(PGO_STAGE),generate)
 	PGO_CFLAGS=-fprofile-generate=$(PGO_DIR) -fprofile-update=prefer-atomic -DPGO_TRAIN
 	PGO_LDFLAGS=-fprofile-generate=$(PGO_DIR)
 else ifeq ($(strip $(PGO_ID)),$(strip $(shell cat $(PGO_STAMP) 2>/dev/null)))
-	PGO_CFLAGS=-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch
+	# partial-training: code the training did not run is optimized as in a
+	# regular build instead of for size, so it cannot end up slower.
+	PGO_CFLAGS=-fprofile-use=$(PGO_DIR) -fprofile-correction -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch
 	PGO_LDFLAGS=-fprofile-use=$(PGO_DIR)
 endif
 

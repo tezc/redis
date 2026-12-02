@@ -416,7 +416,7 @@ commands() {
         # redis-benchmark stops at the first error reply (expected e.g. for
         # writes on a replica or redirections in a cluster).
         if bench "$port" 16 $n $line; then
-            [ "$tier" = 1 ] && bench "$port" 1 $((n / 10)) $line
+            [ "$tier" = 1 ] && bench "$port" 1 $n $line
         else
             failed=$((failed+1)); [ -n "$PGO_TRAIN_VERBOSE" ] && note "error reply: $line"
         fi
@@ -424,6 +424,23 @@ commands() {
 $2
 EOF
     [ $((failed * 4)) -lt $total ]      # fails if a quarter of the commands failed
+}
+
+# core <port>: what real workloads are mostly made of, without pipelining and
+# with more connections: GET / SET on small and medium values, multi-key
+# reads and writes, small hashes.
+core() {
+    local port=$1 size
+    for size in 16 100 1000; do
+        bench "$port" 1 100000 -c 50 -r 100000 -d $size -t set,get
+    done
+    bench "$port" 1 60000 -c 200 -r 100000 -d 100 -t set,get
+    bench "$port" 1 40000 -c 50 -r 100000 mget key:__rand_int__ key:__rand_int__ key:__rand_int__ key:__rand_int__ key:__rand_int__
+    bench "$port" 1 40000 -c 50 -r 100000 mset key:__rand_int__ $V key:__rand_int__ $V key:__rand_int__ $V
+    bench "$port" 1 40000 -c 50 hset sh:__rand_int__ f1 $V f2 $S f3 12345
+    bench "$port" 1 40000 -c 50 hget sh:__rand_int__ f2
+    bench "$port" 1 20000 -c 50 hgetall sh:__rand_int__
+    return 0
 }
 
 # ------------------------------------------------------------- string values
@@ -879,6 +896,7 @@ features() {
 start m $P_M || fail "server did not start"
 cli $P_M xgroup create bst:1 grp 0 mkstream >/dev/null
 commands $P_M "$CMDS$CMDS_STANDALONE" 100 || fail "command workload failed"
+core $P_M
 phase "standalone commands"
 strings $P_M || fail "string workload failed"
 features $P_M || fail "feature workload failed"
@@ -894,6 +912,7 @@ stop m $P_M || fail "server did not stop"
 start m $P_M --io-threads 4 || fail "server did not restart"
 phase "save+restart"
 commands $P_M "$CMDS$CMDS_STANDALONE" 100 2 || fail "command workload failed (io-threads)"
+core $P_M
 strings $P_M || fail "string workload failed (io-threads)"
 
 # Full sync to two replicas (disk-backed and diskless load), a partial resync,
