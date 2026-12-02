@@ -160,8 +160,9 @@ endif
 # 'make pgo && make install' installs the optimized binaries. 'make pgo' always
 # collects a new profile. 'make distclean' removes it.
 #
-# jemalloc is built with the same flags, so it is instrumented and optimized
-# together with the server (dependencies are rebuilt whenever the flags change).
+# jemalloc and lua are built with the same flags, so they are instrumented and
+# optimized together with the server (dependencies are rebuilt whenever the
+# flags change).
 #
 # The profile is tied to the compiler and to the location of the tree (both are
 # recorded in the stamp file); it is ignored if either one changed.
@@ -522,7 +523,7 @@ persist-settings: distclean
 	echo REDIS_LDFLAGS=$(REDIS_LDFLAGS) >> .make-settings
 	echo PREV_FINAL_CFLAGS=$(FINAL_CFLAGS) >> .make-settings
 	echo PREV_FINAL_LDFLAGS=$(FINAL_LDFLAGS) >> .make-settings
-	-(cd ../deps && $(MAKE) $(DEPENDENCY_TARGETS) ENABLE_LTO="$(ENABLE_LTO)" JEMALLOC_PGO_CFLAGS="$(PGO_CFLAGS)")
+	-(cd ../deps && $(MAKE) $(DEPENDENCY_TARGETS) ENABLE_LTO="$(ENABLE_LTO)" PGO_CFLAGS="$(PGO_CFLAGS)")
 
 .PHONY: persist-settings
 
