@@ -11893,6 +11893,10 @@ int RM_RegisterInfoFunc(RedisModuleCtx *ctx, RedisModuleInfoFunc cb) {
     return REDISMODULE_OK;
 }
 
+/* Never inlined, so that a crash inside a module's info callback always shows
+ * this function in the stack trace, also when it is called from the crash
+ * report itself. */
+__attribute__ ((noinline))
 sds modulesCollectInfo(sds info, dict *sections_dict, int for_crash_report, int sections) {
     dictIterator di;
     dictEntry *de;
