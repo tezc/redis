@@ -54,11 +54,10 @@ if {!$::valgrind && !$::tsan} {
             if {$backtrace_supported} {
                 assert_equal 2 [count_log_message 0 "Crashed running the instruction at"]
                 # Make sure the crash trace is printed twice. The module's info callback
-                # shows up 5 times: as the crashing instruction and in the backtrace of
-                # the first report (2), and as the crashing instruction and twice in the
-                # backtrace of the second (3). The callback is counted instead of a
-                # server function because the compiler may inline those.
-                assert_equal 5 [count_log_message 0 "segfaultCrash"]
+                # shows up 6 times: 2 in the first stack trace, 3 in the second and 1
+                # in the "Symbol:" line of the code dump. The callback is counted
+                # instead of a server function because the compiler may inline those.
+                assert_equal 6 [count_log_message 0 "segfaultCrash"]
             }
             assert_equal 1 [count_log_message 0 "=== REDIS BUG REPORT START: Cut & paste starting from here ==="]
         }
