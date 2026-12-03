@@ -843,6 +843,41 @@ sorted_sets() {
     bench "$1" 1 1000 zscan z1k:1 0
 }
 
+# LPOS, LREM and LINSERT that scan a whole list (strings, then integers): the
+# scan loop only gets enough weight with long lists.
+list_scan() {
+    local same="${V%x}y"
+    bench "$1" 16 2000 lpos bl:1 nosuch
+    bench "$1" 16 2000 lpos bl:1 $same
+    bench "$1" 16 1000 lrem bl:1 1 $same
+    bench "$1" 16 1000 linsert bl:1 before $same $V
+    cli "$1" eval 'redis.call("del", KEYS[1]) for i = 1, 10000 do redis.call("rpush", KEYS[1], i) end' 1 il:1 >/dev/null
+    bench "$1" 16 2000 lpos il:1 999999999
+    bench "$1" 16 1000 lrem il:1 1 999999999
+    bench "$1" 16 1000 linsert il:1 before 999999999 1
+}
+
+# SORT of a list, a set and a sorted set (numeric, ALPHA, BY nosort), and
+# CLIENT LIST / INFO with many connections: these loops need many elements or
+# many clients to get weight.
+sort_and_list_clients() {
+    local k
+    cli "$1" eval 'for i = 1, 1000 do local n = i * 7919 % 100003
+                       redis.call("rpush", KEYS[1], n) redis.call("sadd", KEYS[2], n) end
+                   for i = 1, 128 do local n = i * 7919 % 100003
+                       redis.call("sadd", KEYS[3], n) redis.call("zadd", KEYS[4], 1, n)
+                       redis.call("sadd", KEYS[5], "m" .. n) end' 5 so:l so:s so:is so:z so:lp >/dev/null
+    for k in so:l so:s so:is so:z; do
+        bench "$1" 10 500 sort $k
+        bench "$1" 10 500 sort_ro $k
+        bench "$1" 10 500 sort $k alpha
+    done
+    bench "$1" 10 1000 sort so:lp alpha
+    bench "$1" 10 1000 sort so:z by nosort
+    $TO "$BENCH" -p "$1" -q -c 200 -n 2000 client list >/dev/null 2>&1
+    bench "$1" 1 500 info everything
+}
+
 resp3() {
     bench "$1" 16 10000 -3 get key:__rand_int__
     bench "$1" 16 10000 -3 hgetall sh:__rand_int__
@@ -854,7 +889,7 @@ resp3() {
 features() {
     local f
     for f in hash_import transactions scripting streams pubsub expiry blocking keyspace \
-             clients observability bitmaps big_requests sorted_sets resp3; do
+             clients observability bitmaps big_requests sorted_sets list_scan sort_and_list_clients resp3; do
         $f "$1"
     done
     return 0
