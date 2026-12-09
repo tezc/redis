@@ -22,6 +22,15 @@ if {$system_name eq {linux}} {
             close $fd
         }
 
+        proc debug_dump {why} {
+            puts "DEBUG-OOM: $why (ms since bgsave: [expr {[clock milliseconds] - $::dbg_t0}])"
+            catch {puts "DEBUG-OOM pid_max: [exec cat /proc/sys/kernel/pid_max] server pid: [srv 0 pid]"}
+            catch {puts "DEBUG-OOM pgrep: [exec sh -c "ls -l /usr/bin/pgrep; pgrep -P [srv 0 pid]; echo rc=\$?"]"}
+            catch {puts "DEBUG-OOM ps:\n[exec sh -c {ps -eo pid,ppid,etime,args | grep -E 'redis-server|redis-rdb|PID' | tail -60}]"}
+            catch {puts "DEBUG-OOM log:\n[exec tail -n 40 [srv 0 stdout]]"}
+            flush stdout
+        }
+
         test {CONFIG SET oom-score-adj works as expected} {
             set base [get_oom_score_adj]
 
@@ -46,7 +55,12 @@ if {$system_name eq {linux}} {
             r config set rdb-key-save-delay 1000000
             r bgsave
 
-            set child_pid [get_child_pid 0]
+            set ::dbg_t0 [clock milliseconds]
+            if {[catch {set child_pid [get_child_pid 0]} e]} {
+                debug_dump "get_child_pid failed: $e"; after 1500; debug_dump "1.5s later"; error $e
+            }
+            puts "DEBUG-OOM ok: server [srv 0 pid] child $child_pid, [expr {[clock milliseconds] - $::dbg_t0}] ms after bgsave reply"
+            if {![file exists /proc/$child_pid]} { debug_dump "child $child_pid has no /proc entry"; after 1500; debug_dump "1.5s later" }
             # Wait until background child process to setOOMScoreAdj success.
             wait_for_condition 100 10 {
                 [get_oom_score_adj $child_pid] == [expr $base + 30]
