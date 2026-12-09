@@ -1458,6 +1458,10 @@ jobs:
         ${{ matrix.deps }}
         make pgo ${{ matrix.make_args }}
         echo "DEBUG pid_max $(cat /proc/sys/kernel/pid_max) last pid $(sh -c 'echo $$') nproc $(nproc)"
+        echo "DEBUG total processes $(ls -d /proc/[0-9]* | wc -l)"; echo "DEBUG by state:"; ps -eo stat | cut -c1 | sort | uniq -c
+        echo "DEBUG zombies by name:"; ps -eo stat,comm | awk '$1 ~ /^Z/ {print $2}' | sort | uniq -c | sort -rn | head -15
+        echo "DEBUG pid 1: $(cat /proc/1/cmdline | tr '\0' ' ')"
+        time pgrep -P 1 > /dev/null || true
     - name: test
       if: true && !contains(github.event.inputs.skiptests, 'redis')
       run: ./runtest --accurate --verbose --dump-logs ${{ matrix.test_args }} ${{github.event.inputs.test_args}}
